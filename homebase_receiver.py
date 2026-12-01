@@ -103,7 +103,7 @@ def start_server():
 
 model_path = (
     Path(__file__).resolve().parent
-    / "glasses.pt"
+    / "yolo11n.pt"
 )
 print(f"model_path: {model_path}")
 if not model_path.is_file():
