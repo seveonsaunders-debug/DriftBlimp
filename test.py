@@ -57,7 +57,7 @@ def main() -> None:
             messages=[
                 {
                     'role': 'user',
-                    'content': 'If there are eyeglasses, describe the eyeglasses concisely in one sentence 20 words.',
+                    'content': 'If there are eyeglasses, describe only the eyeglasses concisely in one sentence 20 words.',
                     'images': [str(image_path)],
                 }
             ],
