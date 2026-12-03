@@ -1,4 +1,5 @@
 .venv/
+.venv315/
 __pycache__/
 *.py[cod]
 yolov8n.pt
