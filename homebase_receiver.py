@@ -1,381 +1,242 @@
-
+"""Receive ESP32 JPEGs, run YOLO and expose search results to the UI server.
+Run: python homebase_receiver.py --model glasses.pt
+The camera continues sending POST /upload to port 5000; no firmware change needed
+other than setting its Homebase IP address for the current Wi-Fi network.
+"""
+import argparse
+import math
 import os
-from pathlib import Path
-os.environ["OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS"] = "0"
-
-try:
-    import cv2
-except ModuleNotFoundError:
-    cv2 = None
-
-if cv2 is None:
-    raise RuntimeError(
-        "OpenCV (cv2) is required for this receiver. "
-        "Install the GUI-enabled package in the active Python environment, "
-        "e.g. `pip install opencv-python`."
-    )
-
-import numpy as np
 import threading
-from queue import Queue, Empty
-from textwrap import fill
-from flask import Flask, request, jsonify
+import time
+import uuid
+from pathlib import Path
+from queue import Queue, Empty, Full
+
+os.environ['OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS'] = '0'
+import cv2
+import numpy as np
+from flask import Flask, request, jsonify, Response
 from ultralytics import YOLO
 
-# ----------------------------------
-# 1. Network receiver setup
-# ----------------------------------
-
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
-
-# Shared detection status
+app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024
 status_lock = threading.Lock()
-
-detection_status = {
-    "event_id": 0,
-    "target_found": False
-}
-
-# Keep only the newest unprocessed image
 image_queue = Queue(maxsize=1)
+BOOT_ID = uuid.uuid4().hex
+class_names = {}
+classes_by_name = {}
+detection_status = {'event_id': 0, 'target_found': False, 'search_id': None,
+                    'active': False, 'target': None, 'confidence': None,
+                    'threshold': 0.5, 'boot_id': BOOT_ID, 'frames_received': 0}
+target_class_id = None
+found_jpeg = None
+last_frame_time = None
 
 
-# ----------------------------------
-# 2. Receive images from blimp
-# ----------------------------------
+def normalize(name):
+    return ' '.join(name.casefold().split())
 
-@app.route("/upload", methods=["POST"])
+
+@app.post('/upload')
 def receive_image():
-
-    if request.mimetype != "image/jpeg":
-        return jsonify(error="Expected JPEG"), 400
-
-    image_data = request.get_data()
-
-    image_array = np.frombuffer(
-        image_data, dtype=np.uint8
-    )
-
-    frame = cv2.imdecode(
-        image_array, cv2.IMREAD_COLOR
-    )
-
+    global last_frame_time
+    if request.mimetype != 'image/jpeg':
+        return jsonify(error='Expected JPEG'), 400
+    # Bind this upload to the search active when it arrives. A frame decoded
+    # or processed after a new search is started must not count for that search.
+    with status_lock:
+        search_id = detection_status['search_id'] if detection_status['active'] else None
+    frame = cv2.imdecode(np.frombuffer(request.get_data(), dtype=np.uint8), cv2.IMREAD_COLOR)
     if frame is None:
-        return jsonify(error="Invalid image"), 400
-
-    # Discard previous image if necessary
-    if image_queue.full():
+        return jsonify(error='Invalid image'), 400
+    with status_lock:
+        last_frame_time = time.monotonic()
+        detection_status['frames_received'] += 1
         try:
             image_queue.get_nowait()
         except Empty:
             pass
+        try:
+            image_queue.put_nowait((search_id, frame))
+        except Full:
+            pass
+    return jsonify(status='received'), 200
 
-    image_queue.put_nowait(frame)
 
-    print("Image received from blimp!")
-
-    return jsonify(status="received"), 200
-
-# ----------------------------------
-# 3. Return detection status to sender
-# ----------------------------------
-
-@app.route("/status", methods=["GET"])
+@app.get('/status')
 def get_status():
-
     with status_lock:
-        return jsonify(detection_status.copy()), 200
-
-def start_server():
-    app.run(
-        host="0.0.0.0",
-        port=5000,
-        debug=False,
-        use_reloader=False
-    )
+        out = detection_status.copy()
+        out['last_frame_age'] = None if last_frame_time is None else round(time.monotonic()-last_frame_time, 1)
+    return jsonify(out)
 
 
-# ----------------------------------
-# 5. Load object and face detection
-# ----------------------------------
+@app.get('/classes')
+def get_classes():
+    return jsonify([name for _, name in sorted(class_names.items())])
 
 
-model_path = (
-    Path(__file__).resolve().parent
-    / "yolo11n.pt"
-)
-print(f"model_path: {model_path}")
-if not model_path.is_file():
-    raise FileNotFoundError(f"Trained model not found: {model_path}")
-
-yolo = YOLO(str(model_path))
-
-class_names = (
-    yolo.names
-    if isinstance(yolo.names, dict)
-    else dict(enumerate(yolo.names))
-)
-
-classes_by_name = {
-    " ".join(name.casefold().split()):
-        (class_id, name)
-    for class_id, name in class_names.items()
-}
-
-available_classes = [
-    name for _, name in sorted(class_names.items())
-]
-
-print("Available YOLO classes:")
-print(fill(", ".join(available_classes), width=88))
-
-
-# ----------------------------------
-# 6. Choose target object
-# ----------------------------------
-
-while True:
-    target_input = input(
-        "Item to find: "
-    ).strip()
-
-    target_match = classes_by_name.get(
-        " ".join(target_input.casefold().split())
-    )
-
-    if target_match:
-        target_class_id, target_name = target_match
-        break
-
-    print("Invalid class name. Try bottle, cup, etc.")
-
-
-# ----------------------------------
-# 7. Set confidence threshold
-# ----------------------------------
-
-while True:
-    threshold_input = input(
-        "Minimum confidence (0-100%, default 50): "
-    ).strip()
-
+@app.post('/target')
+def set_target():
+    global target_class_id, found_jpeg
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict) or not isinstance(data.get('name'), str):
+        return jsonify(error='Target name is required'), 400
+    match = classes_by_name.get(normalize(data['name']))
+    if not match:
+        return jsonify(error='Target not in loaded model', classes=list(class_names.values())), 400
     try:
-        confidence_threshold = (
-            float(threshold_input) / 100
-            if threshold_input else 0.5
-        )
-    except ValueError:
-        print("Enter a valid number.")
-        continue
-
-    if 0 <= confidence_threshold <= 1:
-        break
-
-    print("Enter a number between 0 and 100.")
-
-
-# ----------------------------------
-# 8. Start HTTP server in background
-# ----------------------------------
-
-server_thread = threading.Thread(
-    target=start_server,
-    daemon=True
-)
-
-server_thread.start()
-
-print("Homebase ready to receive images")
-print(f"Looking for: {target_name}")
-print("Press O to toggle other objects")
-print("Press Q to quit")
-
-show_other_objects = False
-target_was_found = False
-display_window_open = False
-
-
-# ----------------------------------
-# 9. Process incoming images
-# ----------------------------------
-
-while True:
-
-    try:
-        frame = image_queue.get(timeout=0.1)
-
-    except Empty:
-        # waitKey requires a HighGUI window, which is created by the first imshow.
-        if not display_window_open:
-            continue
-
-        key = cv2.waitKey(1) & 0xFF
-
-        if key == ord("q"):
-            break
-
-        if key == ord("o"):
-            show_other_objects = not show_other_objects
-            print("Other objects:", show_other_objects)
-
-        continue
-
-    # ----------------------------------
-    # 10. YOLO object detection
-    # ----------------------------------
-
-    results = yolo(frame, verbose=False)[0]
-
-    object_count = 0
-    target_confidence = 0.0
-
-    for box in results.boxes:
-
-        conf = float(box.conf[0])
-
-        if conf < confidence_threshold:
-            continue
-
-        class_id = int(box.cls[0])
-        is_target = class_id == target_class_id
-
-        if is_target:
-            target_confidence = max(
-                target_confidence, conf
-            )
-
-        elif not show_other_objects:
-            continue
-
-        x1, y1, x2, y2 = map(
-            int, box.xyxy[0]
-        )
-
-        label = (
-            f"{class_names[class_id]} "
-            f"{conf * 100:.1f}%"
-        )
-
-        cv2.rectangle(
-            frame,
-            (x1, y1),
-            (x2, y2),
-            (255, 128, 0),
-            2
-        )
-
-        cv2.putText(
-            frame,
-            label,
-            (x1, max(y1 - 10, 20)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (255, 128, 0),
-            2
-        )
-
-        object_count += 1
-
-    # ----------------------------------
-    # 11. Target identification
-    # ----------------------------------
-
-    target_found = (
-        target_confidence >= confidence_threshold
-    )
-
-    # Update shared status for Computer 1
+        threshold = float(data.get('confidence', 0.5))
+        if not math.isfinite(threshold) or not 0 < threshold <= 1:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify(error='Confidence must be greater than 0 and at most 1'), 400
     with status_lock:
-
-        detection_status["target_found"] = target_found
-
-        # Increment event only when target
-        # changes from NOT FOUND to FOUND
-        if target_found and not target_was_found:
-
-            detection_status["event_id"] += 1
-
-            print(
-                "Detection event:",
-                detection_status["event_id"]
-            )
-
-    # Print detection message only once
-    # per new target detection
-    if target_found and not target_was_found:
-
-        print(
-            f"Found {target_name} at "
-            f"{target_confidence * 100:.1f}%"
-        )
-
-    target_was_found = target_found
-
-    # ----------------------------------
-    # 12. Face detection
-    # ----------------------------------
-
-    gray = cv2.cvtColor(
-        frame, cv2.COLOR_BGR2GRAY
-    )
+        target_class_id, name = match
+        found_jpeg = None
+        search_id = uuid.uuid4().hex
+        detection_status.update(search_id=search_id, target=name, threshold=threshold,
+                                target_found=False, confidence=None, active=True)
+        try:
+            image_queue.get_nowait()
+        except Empty:
+            pass
+        out = detection_status.copy()
+    print(f'Search {search_id[:8]}: {name} at {threshold:.0%} confidence')
+    return jsonify(out)
 
 
-
-    
-
-        
-
-    # ----------------------------------
-    # 13. Display detection information
-    # ----------------------------------
-
-    status = (
-        f"Found {target_name}: "
-        f"{target_confidence * 100:.1f}%"
-        if target_found
-        else f"Searching for {target_name}"
-    )
-
-    cv2.putText(
-        frame,
-        status,
-        (10, 30),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
-        (0, 0, 255),
-        2
-    )
-
-    cv2.putText(
-        frame,
-        f"Objects: {object_count}",
-        (10, 60),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
-        (0, 0, 255),
-        2
-    )
-
-    cv2.imshow(
-        "DriftBlimp Homebase Detection",
-        frame
-    )
-    display_window_open = True
-
-    key = cv2.waitKey(1) & 0xFF
-
-    if key == ord("o"):
-        show_other_objects = not show_other_objects
-        print("Other objects:", show_other_objects)
-
-    elif key == ord("q"):
-        break
+@app.post('/cancel')
+def cancel():
+    global found_jpeg
+    data = request.get_json(silent=True) or {}
+    with status_lock:
+        if not isinstance(data, dict) or data.get('search_id') != detection_status['search_id']:
+            return jsonify(error='Search no longer current'), 409
+        detection_status.update(active=False, target_found=False, confidence=None, search_id=None)
+        found_jpeg = None
+    return jsonify(ok=True)
 
 
-# ----------------------------------
-# 14. Clean up
-# ----------------------------------
+@app.get('/found_image')
+def get_found_image():
+    with status_lock:
+        wanted = request.args.get('search_id')
+        if (wanted and wanted != detection_status['search_id']) or found_jpeg is None:
+            return jsonify(error='No image for this search'), 404
+        jpeg = found_jpeg
+    return Response(jpeg, mimetype='image/jpeg', headers={'Cache-Control': 'no-store'})
 
-cv2.destroyAllWindows()
-print("DriftBlimp homebase stopped")
+
+def crop_image(frame, box):
+    """Include the object and some context, bounded by the actual frame."""
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = box
+    x1, x2 = max(0, x1), min(w, x2)
+    y1, y2 = max(0, y1), min(h, y2)
+    if x2 <= x1 or y2 <= y1:
+        return frame
+    cw = min(w, max(1, int(max((x2-x1)*1.7, (y2-y1)*1.7*4/3))))
+    ch = min(h, max(1, int(max((y2-y1)*1.7, cw*3/4))))
+    left = max(0, min(w-cw, int((x1+x2-cw)/2)))
+    top = max(0, min(h-ch, int((y1+y2-ch)/2)))
+    return frame[top:top+ch, left:left+cw]
+
+
+def process_frame(yolo, frame, frame_search_id, show_other=False):
+    global found_jpeg
+    with status_lock:
+        sid = detection_status['search_id']
+        active = detection_status['active'] and sid == frame_search_id
+        cid = target_class_id
+        threshold = detection_status['threshold']
+        name = detection_status['target']
+    preview = frame.copy()
+    best = None
+    count = 0
+    if active or show_other:
+        # Pass the threshold to YOLO too, so its default filtering does not
+        # silently prevent detections at a lower configured confidence.
+        results = yolo(frame, conf=threshold, verbose=False)[0]
+        for b in results.boxes:
+            conf = float(b.conf[0]); cls = int(b.cls[0])
+            if conf < threshold:
+                continue
+            xy = tuple(map(int, b.xyxy[0]))
+            if active and cls == cid and (best is None or conf > best[0]):
+                best = (conf, xy)
+            if not show_other and (not active or cls != cid):
+                continue
+            x1,y1,x2,y2 = xy
+            cv2.rectangle(preview, (x1,y1), (x2,y2), (255,128,0), 2)
+            cv2.putText(preview, f'{class_names[cls]} {conf:.1%}', (x1,max(y1-10,20)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,128,0), 2)
+            count += 1
+    if best is not None:
+        conf, xy = best
+        # Encode from the unannotated source, not the preview overlay.
+        ok, jpg = cv2.imencode('.jpg', crop_image(frame, xy), [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if ok:
+            with status_lock:
+                # Reject an inference that finished after cancel or retarget.
+                if detection_status['active'] and detection_status['search_id'] == sid:
+                    found_jpeg = jpg.tobytes()
+                    detection_status.update(target_found=True, active=False, confidence=conf)
+                    detection_status['event_id'] += 1
+                    print(f'Found {name}: {conf:.1%}; event {detection_status["event_id"]}')
+    with status_lock:
+        state = detection_status.copy()
+    label = (f'Found {state["target"]}: {state["confidence"]:.1%}' if state['target_found'] else
+             f'Searching for {state["target"]}' if state['active'] else 'Waiting for a UI search')
+    cv2.putText(preview, label, (10,30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,0,255), 2)
+    cv2.putText(preview, f'Objects: {count}', (10,60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,0,255), 2)
+    return preview
+
+
+def main():
+    global class_names, classes_by_name
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--model', default=os.environ.get('DRIFT_MODEL', 'glasses.pt'))
+    parser.add_argument('--headless', action='store_true', help='Disable OpenCV preview')
+    args = parser.parse_args()
+    path = Path(args.model).expanduser()
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parent / path
+    if not path.is_file():
+        raise SystemExit(f'Model not found: {path}. Supply --model PATH.')
+    yolo = YOLO(str(path))
+    class_names = yolo.names if isinstance(yolo.names, dict) else dict(enumerate(yolo.names))
+    classes_by_name = {normalize(n): (i,n) for i,n in class_names.items()}
+    print('Loaded model:', path)
+    print('Available classes:', ', '.join(class_names.values()))
+    print('Waiting for UI search and camera JPEG uploads on port 5000')
+    threading.Thread(target=lambda: app.run(host='0.0.0.0', port=5000, debug=False, use_reloader=False), daemon=True).start()
+    window = 'DriftBlimp Homebase Detection'
+    show_other = False
+    if not args.headless:
+        cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(window, 960, 720)
+        cv2.moveWindow(window, 100, 100)
+    try:
+        while True:
+            try:
+                sid, frame = image_queue.get(timeout=0.1)
+                preview = process_frame(yolo, frame, sid, show_other)
+                if not args.headless:
+                    cv2.imshow(window, preview)
+            except Empty:
+                pass
+            if not args.headless:
+                key = cv2.waitKey(1) & 0xff
+                if key == ord('q'):
+                    break
+                if key == ord('o'):
+                    show_other = not show_other
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if not args.headless:
+            cv2.destroyAllWindows()
+
+
+if __name__ == '__main__':
+    main()
