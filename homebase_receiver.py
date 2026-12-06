@@ -1,5 +1,5 @@
 """Receive ESP32 JPEGs, run YOLO and expose search results to the UI server.
-Run: python homebase_receiver.py --model glasses.pt
+Run: python homebase_receiver.py --model glasses.pt yolo11n.pt
 The camera continues sending POST /upload to port 5000; no firmware change needed
 other than setting its Homebase IP address for the current Wi-Fi network.
 """
@@ -23,12 +23,14 @@ app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024
 status_lock = threading.Lock()
 image_queue = Queue(maxsize=1)
 BOOT_ID = uuid.uuid4().hex
-class_names = {}
+models = {}
+model_names = {}
 classes_by_name = {}
 detection_status = {'event_id': 0, 'target_found': False, 'search_id': None,
                     'active': False, 'target': None, 'confidence': None,
                     'threshold': 0.5, 'boot_id': BOOT_ID, 'frames_received': 0}
 target_class_id = None
+target_model = None
 found_jpeg = None
 last_frame_time = None
 
@@ -73,18 +75,20 @@ def get_status():
 
 @app.get('/classes')
 def get_classes():
-    return jsonify([name for _, name in sorted(class_names.items())])
+    return jsonify(sorted((entry[2] for entry in classes_by_name.values()), key=str.casefold))
 
 
 @app.post('/target')
 def set_target():
-    global target_class_id, found_jpeg
+    global target_class_id, target_model, found_jpeg
     data = request.get_json(silent=True) or {}
     if not isinstance(data, dict) or not isinstance(data.get('name'), str):
         return jsonify(error='Target name is required'), 400
-    match = classes_by_name.get(normalize(data['name']))
+    key = normalize(data['name'])
+    aliases = {'phone': 'cell phone', 'tv remote': 'remote', 'eyeglasses': 'glasses'}
+    match = classes_by_name.get(key) or classes_by_name.get(aliases.get(key, ''))
     if not match:
-        return jsonify(error='Target not in loaded model', classes=list(class_names.values())), 400
+        return jsonify(error='Target not in loaded models', classes=[e[2] for e in classes_by_name.values()]), 400
     try:
         threshold = float(data.get('confidence', 0.5))
         if not math.isfinite(threshold) or not 0 < threshold <= 1:
@@ -92,17 +96,17 @@ def set_target():
     except (TypeError, ValueError):
         return jsonify(error='Confidence must be greater than 0 and at most 1'), 400
     with status_lock:
-        target_class_id, name = match
+        target_model, target_class_id, name = match
         found_jpeg = None
         search_id = uuid.uuid4().hex
         detection_status.update(search_id=search_id, target=name, threshold=threshold,
-                                target_found=False, confidence=None, active=True)
+                                target_found=False, confidence=None, active=True, model=target_model)
         try:
             image_queue.get_nowait()
         except Empty:
             pass
         out = detection_status.copy()
-    print(f'Search {search_id[:8]}: {name} at {threshold:.0%} confidence')
+    print(f'Search {search_id[:8]}: {name} using {target_model} at {threshold:.0%} confidence')
     return jsonify(out)
 
 
@@ -143,21 +147,22 @@ def crop_image(frame, box):
     return frame[top:top+ch, left:left+cw]
 
 
-def process_frame(yolo, frame, frame_search_id, show_other=False):
+def process_frame(frame, frame_search_id, show_other=False):
     global found_jpeg
     with status_lock:
         sid = detection_status['search_id']
         active = detection_status['active'] and sid == frame_search_id
         cid = target_class_id
+        model_key = target_model if active else (target_model or next(iter(models), None))
         threshold = detection_status['threshold']
         name = detection_status['target']
     preview = frame.copy()
     best = None
     count = 0
-    if active or show_other:
+    if model_key is not None and (active or show_other):
         # Pass the threshold to YOLO too, so its default filtering does not
         # silently prevent detections at a lower configured confidence.
-        results = yolo(frame, conf=threshold, verbose=False)[0]
+        results = models[model_key](frame, conf=threshold, verbose=False)[0]
         for b in results.boxes:
             conf = float(b.conf[0]); cls = int(b.cls[0])
             if conf < threshold:
@@ -169,7 +174,7 @@ def process_frame(yolo, frame, frame_search_id, show_other=False):
                 continue
             x1,y1,x2,y2 = xy
             cv2.rectangle(preview, (x1,y1), (x2,y2), (255,128,0), 2)
-            cv2.putText(preview, f'{class_names[cls]} {conf:.1%}', (x1,max(y1-10,20)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,128,0), 2)
+            cv2.putText(preview, f'{model_names[model_key][cls]} {conf:.1%}', (x1,max(y1-10,20)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,128,0), 2)
             count += 1
     if best is not None:
         conf, xy = best
@@ -193,21 +198,29 @@ def process_frame(yolo, frame, frame_search_id, show_other=False):
 
 
 def main():
-    global class_names, classes_by_name
+    global models, model_names, classes_by_name
     parser = argparse.ArgumentParser()
-    parser.add_argument('--model', default=os.environ.get('DRIFT_MODEL', 'glasses.pt'))
+    parser.add_argument('--model', '--models', nargs='+', default=os.environ.get('DRIFT_MODELS', 'glasses.pt yolo11n.pt').split(),
+                        help='One or more local .pt checkpoints; first model wins duplicate class names')
     parser.add_argument('--headless', action='store_true', help='Disable OpenCV preview')
     args = parser.parse_args()
-    path = Path(args.model).expanduser()
-    if not path.is_absolute():
-        path = Path(__file__).resolve().parent / path
-    if not path.is_file():
-        raise SystemExit(f'Model not found: {path}. Supply --model PATH.')
-    yolo = YOLO(str(path))
-    class_names = yolo.names if isinstance(yolo.names, dict) else dict(enumerate(yolo.names))
-    classes_by_name = {normalize(n): (i,n) for i,n in class_names.items()}
-    print('Loaded model:', path)
-    print('Available classes:', ', '.join(class_names.values()))
+    for value in args.model:
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            path = Path(__file__).resolve().parent / path
+        if not path.is_file():
+            raise SystemExit(f'Model not found: {path}. Supply --model PATH [PATH ...].')
+        key = str(path.resolve())
+        if key in models:
+            continue
+        yolo = YOLO(str(path))
+        names = yolo.names if isinstance(yolo.names, dict) else dict(enumerate(yolo.names))
+        models[key] = yolo
+        model_names[key] = names
+        for cid, name in names.items():
+            classes_by_name.setdefault(normalize(name), (key, int(cid), name))
+        print('Loaded model:', path, '| classes:', len(names))
+    print('Available classes:', ', '.join(sorted(e[2] for e in classes_by_name.values())))
     print('Waiting for UI search and camera JPEG uploads on port 5000')
     threading.Thread(target=lambda: app.run(host='0.0.0.0', port=5000, debug=False, use_reloader=False), daemon=True).start()
     window = 'DriftBlimp Homebase Detection'
@@ -220,7 +233,7 @@ def main():
         while True:
             try:
                 sid, frame = image_queue.get(timeout=0.1)
-                preview = process_frame(yolo, frame, sid, show_other)
+                preview = process_frame(frame, sid, show_other)
                 if not args.headless:
                     cv2.imshow(window, preview)
             except Empty:

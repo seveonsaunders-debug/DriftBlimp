@@ -34,7 +34,7 @@ MODE = os.environ.get("DRIFT_MODE", "real").lower()          # "mock" or "real"
 HB = os.environ.get("HOMEBASE_URL", "http://127.0.0.1:5000").rstrip("/")  # the real receiver
 HERE = os.path.dirname(os.path.abspath(__file__))
 STEP_SECONDS = 2.5
-MOCK_CLASSES = ["keys", "glasses", "phone", "tv remote", "pill box"]
+MOCK_CLASSES = ["glasses", "keyboard", "cell phone", "remote", "bottle", "cup", "book", "laptop", "mouse", "keys", "pill box"]
 CATEGORIES = ["Everyday", "Medicine", "Other"]
 MOCK_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480" viewBox="0 0 640 480">'
@@ -62,9 +62,8 @@ LOCK = threading.Lock()
 
 
 def _seed():
-    names = [("Keys", "Everyday", "keys"), ("Glasses", "Everyday", "glasses"),
-             ("Phone", "Everyday", "phone"), ("TV remote", "Everyday", "tv remote"),
-             ("Pill box", "Medicine", "pill box")]
+    names = [("Glasses", "Everyday", "glasses"), ("Keyboard", "Everyday", "keyboard"),
+             ("Phone", "Everyday", "cell phone")]
     return [{"id": n + 1, "name": a, "cat": b, "model_class": c, "notes": "",
              "last_found": None} for n, (a, b, c) in enumerate(names)]
 
@@ -113,7 +112,7 @@ def _find(item_id):
 class ItemBody(BaseModel):
     name: str = Field(min_length=1, max_length=60)
     cat: str = "Everyday"
-    model_class: str = Field(default="", max_length=60)
+    model_class: str = Field(min_length=1, max_length=120)
     notes: str = Field(default="", max_length=500)
 
 
@@ -121,8 +120,14 @@ def _clean(body):
     name = body.name.strip()
     if not name:
         raise HTTPException(400, "Please give the item a name.")
+    # Read currently loaded classes before acquiring the item storage lock.
+    target = body.model_class.strip()
+    available = classes()
+    match = next((c for c in available if isinstance(c, str) and c.casefold() == target.casefold()), None)
+    if not match:
+        raise HTTPException(400, "Choose an object type supported by the loaded YOLO models.")
     return {"name": name, "cat": body.cat if body.cat in CATEGORIES else "Other",
-            "model_class": body.model_class.strip(), "notes": body.notes.strip()}
+            "model_class": match, "notes": body.notes.strip()}
 
 
 @app.get("/api/items")
@@ -133,9 +138,10 @@ def list_items():
 
 @app.post("/api/items")
 def add_item(body: ItemBody):
+    cleaned = _clean(body)
     with LOCK:
         item = {"id": max([i["id"] for i in ITEMS] + [0]) + 1,
-                "last_found": None, **_clean(body)}
+                "last_found": None, **cleaned}
         ITEMS.append(item)
         _save()
         return _public(item)
@@ -143,9 +149,10 @@ def add_item(body: ItemBody):
 
 @app.put("/api/items/{item_id}")
 def edit_item(item_id: int, body: ItemBody):
+    cleaned = _clean(body)
     with LOCK:
         item = _find(item_id)
-        item.update(_clean(body))
+        item.update(cleaned)
         _save()
         return _public(item)
 
@@ -194,11 +201,12 @@ STATE_LOCK = threading.RLock()
 STATE = {"mode": "IDLE", "item_id": None, "t0": 0.0, "before_stop": None,
          "map_pct": 0, "battery": 85, "found": False, "baseline": 0,
          "hb_ok": False, "search_id": None, "error": None,
-         "last_frame_age": None, "confidence": None}
+         "last_frame_age": None, "confidence": None, "target_item": None}
 FOUND_JPEG = None
 
 class SearchRequest(BaseModel):
-    item_id: int
+    item_id: int | None = None
+    model_class: str | None = Field(default=None, max_length=120)
     confidence: float = Field(default=float(os.environ.get("DRIFT_CONFIDENCE", "0.5")), gt=0, le=1)
 
 
@@ -244,7 +252,7 @@ def _start_real(item, confidence):
     target = (item["model_class"] or item["name"]).strip()
     r = _homebase("POST", "/target", json={"name": target, "confidence": confidence})
     if r.status_code == 400:
-        raise HTTPException(400, f'The loaded model cannot find "{item["name"]}". Choose a supported AI class in Caregiver settings.')
+        raise HTTPException(400, f'The loaded models cannot find "{item["name"]}". Choose a supported AI class in Caregiver settings.')
     data = _json(r)
     if not isinstance(data, dict) or not data.get("search_id"):
         raise HTTPException(502, "Install the updated Homebase receiver (search_id missing).")
@@ -309,6 +317,7 @@ def status():
                 "found": STATE["found"], "battery": STATE["battery"], "map_pct": STATE["map_pct"],
                 "demo": MODE != "real", "homebase_ok": MODE != "real" or STATE["hb_ok"],
                 "search_id": STATE["search_id"], "error": STATE["error"],
+                "target_item": STATE["target_item"],
                 "last_frame_age": STATE["last_frame_age"], "confidence": STATE["confidence"]}
 
 
@@ -331,14 +340,26 @@ def found_image(search_id: str | None = None):
 @app.post("/api/search")
 def search(req: SearchRequest):
     with STATE_LOCK:
-        with LOCK:
-            item = dict(_find(req.item_id))
+        if (req.item_id is None) == (req.model_class is None):
+            raise HTTPException(400, "Choose one registered item or detectable class.")
+        if req.item_id is not None:
+            with LOCK:
+                item = _public(_find(req.item_id))
+        else:
+            target = req.model_class.strip()
+            if not target:
+                raise HTTPException(400, "Choose an object.")
+            if MODE != "real" and target not in MOCK_CLASSES:
+                raise HTTPException(400, "Class not available in demo mode.")
+            item = {"id": None, "name": {"cell phone": "Phone"}.get(target, target.capitalize()),
+                    "model_class": target, "photos": []}
         if MODE == "real":
             _start_real(item, req.confidence)
         else:
             STATE["search_id"] = uuid.uuid4().hex
         _clear_result()
         STATE["item_id"] = req.item_id
+        STATE["target_item"] = item
         _set("SEARCHING")
         return {"ok": True, "search_id": STATE["search_id"]}
 
@@ -382,8 +403,9 @@ def resume():
     with STATE_LOCK:
         prev = STATE["before_stop"] or "IDLE"
         if MODE == "real" and prev == "SEARCHING":
-            with LOCK:
-                item = dict(_find(STATE["item_id"]))
+            item = STATE["target_item"]
+            if not item:
+                raise HTTPException(409, "No previous search to resume.")
             _start_real(item, STATE.get("threshold", 0.5))
             _clear_result()
         _set(prev)

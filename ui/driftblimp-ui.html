@@ -68,18 +68,51 @@ const $=s=>document.querySelector(s);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const SEARCH=['Flying over to look','Looking around the room','Checking what I see'];
 const RET=['Flying back home','Landing on the dock','Charging'];
-const EM=[['key','🔑'],['glass','👓'],['phone','📱'],['remote','📺'],['pill','💊'],['med','💊'],['wallet','👛'],['purse','👛'],['hat','🧢'],['cane','🦯']];
-const SCROLL=['care','items','edit','settings','setup','mapping','rooms'];
-const S={screen:'home',page:0,sel:null,stage:0,ret:0,found:false,paused:null,edit:null,noimg:false,ft:0,battery:85,nid:10,
- items:['Keys','Glasses','Phone','TV remote','Pill box'].map((n,i)=>({id:i+1,name:n,cat:i==4?'Medicine':'Everyday',photos:[null,null,null]})),
+const EM=[['keyboard','⌨️'],['key','🔑'],['glass','👓'],['phone','📱'],['remote','📺'],['pill','💊'],['med','💊'],['wallet','👛'],['purse','👛'],['hat','🧢'],['cane','🦯']];
+const SCROLL=['catalog','care','items','edit','settings','setup','mapping','rooms'];
+const S={screen:'home',page:0,sel:null,virtual:null,pickFrom:'home',stage:0,ret:0,found:false,paused:null,edit:null,noimg:false,ft:0,battery:85,nid:10,
+ items:[['Glasses','glasses'],['Keyboard','keyboard'],['Phone','cell phone']].map(([name,model_class],i)=>({id:i+1,name,model_class,cat:'Everyday',photos:[null,null,null]})),
  set:{name:'Blimp',ts:1,dim:0},map:{cells:[],pct:0,run:false,done:false,last:-1}};
 const LIVE={on:false,ok:false,demo:location.protocol==='file:',hb:false,last:undefined,classes:[],idle:0,sid:null,age:null};
-let busy=false,polling=false,commandVersion=0;
+let busy=false,polling=false,commandVersion=0,editorLoading=false,editorError="",editorRequest=0;
 const real=()=>LIVE.on&&!LIVE.demo;
 let timer=null,LAST='',SIG='',H=null;
 const stop=()=>{clearInterval(timer);timer=null};
 const go=s=>{S.screen=s;render()};
-const cur=()=>S.items.find(i=>i.id===S.sel)||{name:'item',photos:[]};
+const cur=()=>S.virtual||S.items.find(i=>i.id===S.sel)||{name:'item',photos:[]};
+const alias=n=>({'phone':'cell phone','tv remote':'remote','eyeglasses':'glasses'}[n]||n);
+const norm=n=>String(n||'').trim().toLowerCase().replace(/\s+/g,' ');
+const classKey=n=>LIVE.classes.find(c=>norm(c)===norm(n))||LIVE.classes.find(c=>norm(c)===alias(norm(n)))||null;
+const itemClass=i=>i.model_class||i.name;
+const friendly=c=>norm(c)==='cell phone'?'Phone':c.charAt(0).toUpperCase()+c.slice(1);
+const virtualItem=c=>({id:null,name:friendly(c),model_class:c,photos:[]});
+function homeItems(){
+ const supported=i=>!LIVE.classes.length||!!classKey(itemClass(i));
+ const saved=S.items.filter(supported),used=new Set(),out=[];
+ for(const c of ['glasses','keyboard','cell phone']){
+  const key=classKey(c);
+  const item=saved.find(i=>norm(classKey(itemClass(i))||alias(norm(itemClass(i))))===norm(key||c));
+  if(item){out.push(item);used.add(item.id)}else if(key)out.push(virtualItem(key));
+ }
+ return out.concat(saved.filter(i=>!used.has(i.id)));
+}
+async function loadClasses(){
+ if(!LIVE.on){if(LIVE.demo){LIVE.classes=['glasses','keyboard','cell phone'];return}throw new Error('Start the UI server and Homebase first.');}
+ const list=await api('/classes');if(!Array.isArray(list)||!list.every(c=>typeof c==='string'))throw new Error('Invalid class list from Homebase.');
+ LIVE.classes=[...new Set(list)].sort((a,b)=>a.localeCompare(b));
+}
+async function refreshEditorClasses(){
+ const it=S.edit,seq=++editorRequest;editorLoading=true;editorError='';render();
+ try{await loadClasses();if(!LIVE.classes.length)throw new Error('No classes available. Check the loaded models.');}
+ catch(e){editorError=e.message;}
+ finally{if(seq===editorRequest){editorLoading=false;if(S.screen==='edit'&&S.edit===it)render();}}
+}
+function openEditor(id){
+ S.edit=id==='new'?{isNew:true,name:'',cat:'Everyday',model_class:'',photos:[null,null,null]}:JSON.parse(JSON.stringify(S.items.find(i=>i.id==id)));
+ S.screen='edit';refreshEditorClasses();
+}
+function chooseClass(c){S.pickFrom=S.screen;S.sel=null;S.virtual=virtualItem(c);S.noimg=false;go('confirm')}
+
 const lc=i=>esc(i.name.toLowerCase());
 function em(n){n=n.toLowerCase();for(const[k,e]of EM)if(n.includes(k))return e;return '📦'}
 function pic(i){const p=(i.photos||[]).find(x=>x);return p?`<img src="${p}" alt="${esc(i.name)}">`:`<span class="em">${em(i.name)}</span>`}
@@ -92,14 +125,17 @@ const back=(to,l)=>`<button data-go="${to}">← ${l||'Back'}</button>`;
 
 /* ---------- screens ---------- */
 const V={
-home(){const per=6,pages=Math.max(1,Math.ceil(S.items.length/per));S.page=Math.min(S.page,pages-1);
- const list=S.items.slice(S.page*per,S.page*per+per),n=list.length,port=matchMedia('(orientation:portrait)').matches;
+home(){const all=homeItems(),per=6,pages=Math.max(1,Math.ceil(all.length/per));S.page=Math.min(S.page,pages-1);
+ const list=all.slice(S.page*per,S.page*per+per),n=list.length,port=matchMedia('(orientation:portrait)').matches;
  const c=port?2:(n<=2?Math.max(n,1):n<=4?2:3),r=Math.max(1,Math.ceil(n/c));
  return `<h1>What are you looking for?</h1><div class="grid" style="grid-template-columns:repeat(${c},1fr);grid-template-rows:repeat(${r},1fr)">`+
- (list.map(i=>`<button class="tile" data-pick="${i.id}"><span class="pic">${pic(i)}</span><span class="nm">${esc(i.name)}</span></button>`).join('')||'<p class="msg">No items yet. Please ask a caregiver.</p>')+`</div>`+
+ (list.map(i=>`<button class="tile" ${i.id===null?`data-class="${esc(i.model_class)}"`:`data-pick="${i.id}"`}><span class="pic">${pic(i)}</span><span class="nm">${esc(i.name)}</span></button>`).join('')||'<p class="msg">No items yet. Please ask a caregiver.</p>')+`</div>`+
  (pages>1?`<div class="row"><button data-page="-1"${S.page?'':' disabled'}>◀ Back</button><button data-page="1"${S.page<pages-1?'':' disabled'}>More ▶</button></div>`:'')+
- `<button class="small hold" id="cg">🔒 Caregiver: hold for 3 seconds</button>`},
-confirm(){const it=cur();return `<h1>Find your ${lc(it)}?</h1><div class="hero">${pic(it)}</div><div class="row"><button class="ok" data-act="yes">✔ Yes</button><button data-go="home">✖ No</button></div>`},
+ `<button class="pri small" data-act="catalog">🔎 All detectable objects</button><button class="small hold" id="cg">🔒 Caregiver: hold for 3 seconds</button>`},
+catalog(){return `<h1>All detectable objects</h1><p>Choose any object the loaded AI models can recognize.</p>`+
+ (LIVE.classes.length?`<label for="catalogClass">Object</label><select id="catalogClass">${LIVE.classes.map(c=>`<option value="${esc(c)}">${esc(friendly(c))}</option>`).join('')}</select><button class="pri" data-act="chooseclass">Choose object</button>`:'<p class="msg">No model classes available. Check the Homebase connection.</p>')+
+ `<button data-act="reloadclasses">Refresh object list</button>${back('home','Back to start')}`},
+confirm(){const it=cur();return `<h1>Find your ${lc(it)}?</h1><div class="hero">${pic(it)}</div><div class="row"><button class="ok" data-act="yes">✔ Yes</button><button data-go="${S.pickFrom}">✖ No</button></div>`},
 search(){const it=cur(),k=Math.min(S.stage,2);
  return `<h1>I am looking for your ${lc(it)}</h1><div class="hero">${pic(it)}</div><p class="msg">${real()?(!LIVE.hb?'Homebase disconnected. Waiting to reconnect':LIVE.age===null||LIVE.age>=15?'Waiting for a camera picture':'Checking camera pictures'):SEARCH[k]}…</p><div class="dots">${[0,1,2].map(i=>`<i class="${i<=k?'on':''}"></i>`).join('')}</div><button class="pri" data-act="endsearch">${real()?'Stop searching':'🏠 Stop and come home'}</button>`},
 return(){const it=cur();let h;
@@ -109,15 +145,22 @@ return(){const it=cur();let h;
  if(real())return h+`<p class="msg">${S.found?'Search complete.':'Search ended.'}</p><button class="ok" data-act="done">OK</button>`;
   return h+`<p class="msg">${S.ret>=3?'The blimp is home and charging.':RET[S.ret]+'…'}</p>`+(S.found||S.ret>=3?'<button class="ok" data-act="done">OK</button>':'')},
 care(){return `<h1>Caregiver</h1><button data-go="items">📦 Items and pictures</button><button data-go="settings">⚙ Settings</button><button data-go="setup">🗺 Map the house</button><button class="pri" data-go="home">← Back to start</button>`},
-items(){return `<h1>Items and pictures</h1>`+S.items.map(i=>`<div class="card item"><div><b>${esc(i.name)}</b>${i.last_found?`<div class="note">Last found: ${esc(when(i.last_found))}</div>`:''}</div><button data-edit="${i.id}">Edit</button></div>`).join('')+
+items(){return `<h1>Items and pictures</h1>`+S.items.map(i=>`<div class="card item"><div><b>${esc(i.name)}</b><div class="note">AI class: ${esc(i.model_class||'Not selected')}</div>${i.last_found?`<div class="note">Last found: ${esc(when(i.last_found))}</div>`:''}</div><button data-edit="${i.id}">Edit</button></div>`).join('')+
  `<button class="pri" data-edit="new">➕ Add an item</button>${back('care')}`},
 edit(){const it=S.edit;return `<h1>${it.isNew?'Add an item':'Edit item'}</h1>
  <label for="nm">Name</label><input type="text" id="nm" value="${esc(it.name)}" placeholder="For example: Dad’s keys">
  <label for="ct">Type</label><select id="ct">${['Everyday','Medicine','Other'].map(c=>`<option${c===it.cat?' selected':''}>${c}</option>`).join('')}</select>
- ${LIVE.on?`<label for="mc">What the camera looks for</label><input type="text" id="mc" list="cls" value="${esc(it.model_class||'')}" placeholder="Pick from the list"><datalist id="cls">${LIVE.classes.map(c=>`<option value="${esc(c)}">`).join('')}</datalist>`:''}
+ <label for="mc">Object type (YOLO class)</label>
+ <select id="mc" required ${editorLoading||!LIVE.classes.length?'disabled':''}>
+ <option value=""${classKey(it.model_class)?'':' selected'} disabled>Choose object type</option>
+ ${LIVE.classes.map(c=>`<option value="${esc(c)}"${c===classKey(it.model_class)?' selected':''}>${esc(c==='cell phone'?'Phone (cell phone)':friendly(c))}</option>`).join('')}</select>
+ <p class="note">Your item name is shown on the home screen. The camera searches for the selected object type, not the name.</p>
+ ${it.model_class&&!classKey(it.model_class)?`<p class="note">Previous class: ${esc(it.model_class)}. Choose a supported class.</p>`:''}
+ ${editorLoading?'<p class="note">Loading object types…</p>':editorError?`<p class="note">${esc(editorError)}</p>`:`<p class="note">${LIVE.classes.length} available object types</p>`}
+ <button class="small" data-act="refreshitemclasses" ${editorLoading?'disabled':''}>Refresh object types</button>
  <h2>Pictures (the first one is shown on the start screen)</h2>
  <div class="photos">${['Front','Top','Side'].map((l,i)=>`<label class="photo">${it.photos[i]?`<img src="${it.photos[i]}" alt="${l}">`:'📷'}<span>${l}${it.photos[i]?' ✔':''}</span><input type="file" accept="image/*" capture="environment" data-ph="${i}"></label>`).join('')}</div>
- <button class="ok" data-act="saveitem">💾 Save</button>${it.isNew?'':'<button data-act="delitem">🗑 Delete</button>'}${back('items','Cancel')}`},
+ <button class="ok" data-act="saveitem" ${editorLoading||editorError||!LIVE.classes.length?'disabled':''}>💾 Save</button>${it.isNew?'':'<button data-act="delitem">🗑 Delete</button>'}${back('items','Cancel')}`},
 settings(){const s=S.set;return `<h1>Settings</h1>
  <label for="sn">Blimp name</label><input type="text" id="sn" value="${esc(s.name)}">
  <label for="ts">Text size</label><input type="range" id="ts" min="1" max="1.4" step="0.1" value="${s.ts}">
@@ -135,11 +178,11 @@ function status(){let t='🟢 Ready';
  if(S.paused)t='🔴 Paused';else if(S.screen==='search')t='🔵 Looking';else if(S.screen==='return')t=real()?'🟢 Search complete':'🔵 Flying home';else if(S.screen==='mapping')t='🔵 Mapping';
  $('#status').textContent=LIVE.demo?t+'  🔋 '+S.battery+'% (demo)':(!LIVE.on||!LIVE.ok?'⚠ UI server not connected':!LIVE.hb?'⚠ Homebase not connected':t+' • Live detection (flight not connected)');
  $('#bname').textContent=S.set.name}
-const sig=()=>[S.screen,S.sel,S.stage,S.ret,S.found,S.map.pct,S.noimg,S.items.length,S.page,LIVE.sid,LIVE.hb,LIVE.age===null||LIVE.age>=15].join('|');
-function render(){const m=$('#main'),keep=S.screen===LAST?m.scrollTop:0;LAST=S.screen;
- m.className=SCROLL.includes(S.screen)?'scroll':'';m.innerHTML=(V[S.screen]||V.home)();m.scrollTop=keep;SIG=sig();status();
+const sig=()=>[S.screen,S.sel,S.virtual?.model_class,(['home','catalog'].includes(S.screen)?LIVE.classes.join(','):''),S.stage,S.ret,S.found,S.map.pct,S.noimg,S.items.length,S.page,LIVE.sid,LIVE.hb,LIVE.age===null||LIVE.age>=15].join('|');
+function render(){const m=$('#main'),same=S.screen===LAST,keep=same?m.scrollTop:0,chosen=same&&S.screen==='catalog'?$('#catalogClass')?.value:null;LAST=S.screen;
+ m.className=SCROLL.includes(S.screen)?'scroll':'';m.innerHTML=(V[S.screen]||V.home)();if(chosen&&$('#catalogClass')&&LIVE.classes.includes(chosen))$('#catalogClass').value=chosen;m.scrollTop=keep;SIG=sig();status();
  document.documentElement.style.setProperty('--ts',S.set.ts);$('#dim').style.opacity=S.set.dim}
-function refresh(){if(sig()!==SIG)render();else status()}   // only redraws when something changed
+function refresh(){if(S.screen==='edit'){status();return}if(sig()!==SIG)render();else status()}   // only redraws when something changed
 
 /* ---------- actions ---------- */
 async function find(){
@@ -147,7 +190,7 @@ async function find(){
  if(!LIVE.on&&!LIVE.demo){notice('Not connected','Open the application through the running UI server.');return}
  busy=true;
  try{
-  if(LIVE.on){const d=await api('/search',{item_id:S.sel});LIVE.sid=d.search_id;LIVE.last='SEARCHING';S.stage=0;S.found=false;S.noimg=false;go('search')}
+  if(LIVE.on){const d=await api('/search',S.virtual?{model_class:S.virtual.model_class}:{item_id:S.sel});LIVE.sid=d.search_id;LIVE.last='SEARCHING';S.stage=0;S.found=false;S.noimg=false;go('search')}
   else{S.stage=0;S.found=false;S.noimg=false;go('search');searchTimer()}
  }catch(e){notice('I couldn’t start the search',e.message)}finally{busy=false}}
 function searchTimer(){stop();timer=setInterval(()=>{S.stage++;if(S.stage>=3){stop();S.found=true;S.ft=Date.now();S.stage=3;S.ret=0;S.screen='return';render();startRet();return}refresh()},2500)}
@@ -166,12 +209,18 @@ async function saveItemLive(it){
  S.items=await api('/items')}
 function act(a){
  if(a==='yes')find();
+ else if(a==='catalog'||a==='reloadclasses'){go('catalog');loadClasses().then(()=>{if(S.screen==='catalog')render()}).catch(e=>{if(S.screen==='catalog')notice('Could not load objects',e.message)})}
+ else if(a==='chooseclass'){const c=$('#catalogClass')?.value;if(c)chooseClass(c)}
  else if(a==='endsearch')beginReturn(false);
  else if(a==='done'){if(real()){if(busy)return;busy=true;api('/ack',{}).then(()=>{LIVE.last='IDLE';LIVE.sid=null;S.found=false;go('home')}).catch(e=>notice('Problem',e.message)).finally(()=>busy=false)}else{S.found=false;go('home')}}
   else if(a==='retryphoto'){S.noimg=false;S.ft=Date.now();render()}
- else if(a==='saveitem'){const it=S.edit;it.name=($('#nm').value||'').trim()||'New item';it.cat=$('#ct').value;if($('#mc'))it.model_class=$('#mc').value.trim();
-  if(!LIVE.on&&!LIVE.demo){notice('Not connected','Start the UI server first.');return}if(LIVE.on)saveItemLive(it).then(()=>{S.edit=null;go('items')}).catch(e=>notice('Could not save',e.message));
-  else{if(it.isNew){delete it.isNew;it.id=S.nid++;S.items.push(it)}else S.items=S.items.map(i=>i.id===it.id?it:i);S.edit=null;go('items')}}
+ else if(a==='refreshitemclasses')refreshEditorClasses();
+ else if(a==='saveitem'){if(busy||editorLoading)return;const it=S.edit;it.name=($('#nm').value||'').trim();it.cat=$('#ct').value;it.model_class=$('#mc')?.value||'';
+  if(!it.name){notice('Name your item','Enter a name, for example My keyboard.');return}
+  if(editorError||!it.model_class||!classKey(it.model_class)){notice('Choose an object type','Select a supported YOLO class from the list.');return}
+  if(!LIVE.on&&!LIVE.demo){notice('Not connected','Start the UI server first.');return}
+  if(LIVE.on){busy=true;saveItemLive(it).then(()=>{S.edit=null;S.page=0;go('items')}).catch(e=>notice('Could not save',e.message)).finally(()=>busy=false)}
+  else{if(it.isNew){delete it.isNew;it.id=S.nid++;S.items.push(it)}else S.items=S.items.map(i=>i.id===it.id?it:i);S.edit=null;S.page=0;go('items')}}
  else if(a==='delitem'){if(!LIVE.on&&!LIVE.demo){notice('Not connected','Start the UI server first.');return}if(confirm('Delete this item?')){
   if(LIVE.on)api('/items/'+S.edit.id,undefined,'DELETE').then(()=>api('/items')).then(l=>{S.items=l;S.edit=null;go('items')}).catch(e=>notice('Could not delete',e.message));
   else{S.items=S.items.filter(i=>i.id!==S.edit.id);S.edit=null;go('items')}}}
@@ -181,11 +230,12 @@ function act(a){
  else if(a==='cancelmap'){stop();S.map.run=false;if(LIVE.on){LIVE.last='IDLE';api('/setup/finish',{})}go('setup')}
  else if(a==='finishmap'){stop();S.map.run=false;if(LIVE.on){LIVE.last='IDLE';api('/setup/finish',{})}go('rooms')}
  else if(a==='saverooms'){S.map.done=true;go('care')}}
-document.addEventListener('click',e=>{const b=e.target.closest('[data-go],[data-pick],[data-page],[data-edit],[data-act]');if(!b||b.disabled)return;
+document.addEventListener('click',e=>{const b=e.target.closest('[data-go],[data-pick],[data-class],[data-page],[data-edit],[data-act]');if(!b||b.disabled)return;
  if(b.dataset.go)go(b.dataset.go);
- else if(b.dataset.pick){S.sel=+b.dataset.pick;S.noimg=false;go('confirm')}
+ else if(b.dataset.class)chooseClass(b.dataset.class);
+ else if(b.dataset.pick){S.pickFrom='home';S.virtual=null;S.sel=+b.dataset.pick;S.noimg=false;go('confirm')}
  else if(b.dataset.page){S.page+=+b.dataset.page;render()}
- else if(b.dataset.edit){if(LIVE.on)api('/classes').then(l=>{LIVE.classes=l;if(S.screen==='edit'&&$('#mc')&&!$('#mc').value)render()}).catch(()=>{});const id=b.dataset.edit;S.edit=id==='new'?{isNew:true,name:'',cat:'Everyday',photos:[null,null,null]}:JSON.parse(JSON.stringify(S.items.find(i=>i.id==id)));go('edit')}
+ else if(b.dataset.edit)openEditor(b.dataset.edit);
  else act(b.dataset.act)});
 document.addEventListener('input',e=>{const t=e.target;
  if(t.id==='ts'){S.set.ts=+t.value;document.documentElement.style.setProperty('--ts',t.value)}
@@ -194,6 +244,7 @@ document.addEventListener('input',e=>{const t=e.target;
  else if(t.id==='nm'&&S.edit)S.edit.name=t.value});
 document.addEventListener('change',e=>{const t=e.target;
  if(t.id==='ct'&&S.edit)S.edit.cat=t.value;
+ if(t.id==='mc'&&S.edit)S.edit.model_class=t.value;
  if(t.dataset&&t.dataset.ph!==undefined&&t.files[0]&&S.edit){
   const i=+t.dataset.ph,url=URL.createObjectURL(t.files[0]),img=new Image();
   img.onload=()=>{const k=Math.min(1,800/Math.max(img.width,img.height)),c=document.createElement('canvas');
@@ -228,10 +279,11 @@ async function doStop(fromStatus=false){if(busy&&!fromStatus)return;busy=true;
 async function poll(){
  if(polling||busy)return;polling=true;const version=commandVersion;
  try{const d=await api('/status');if(busy||version!==commandVersion)return;
-  const first=!LIVE.on;LIVE.on=true;LIVE.ok=true;LIVE.demo=d.demo;LIVE.hb=d.homebase_ok;LIVE.age=d.last_frame_age;S.battery=d.battery;
-  if(first){try{S.items=await api('/items')}catch(e){}try{LIVE.classes=await api('/classes')}catch(e){}render()}
+  const first=!LIVE.on,wasHB=LIVE.hb;LIVE.on=true;LIVE.ok=true;LIVE.demo=d.demo;LIVE.hb=d.homebase_ok;LIVE.age=d.last_frame_age;S.battery=d.battery;
+  if(first){try{S.items=await api('/items')}catch(e){}}
+  if(first||(LIVE.hb&&!wasHB)||(LIVE.hb&&!LIVE.classes.length)){try{await loadClasses()}catch(e){}if(['home','catalog'].includes(S.screen))render()}
   if(busy||version!==commandVersion)return;
-  if(d.item_id!=null&&['SEARCHING','FOUND','RETURNING','ESTOPPED'].includes(d.mode))S.sel=d.item_id;
+  if(['SEARCHING','FOUND','RETURNING','ESTOPPED'].includes(d.mode)&&d.target_item){S.sel=d.item_id;S.virtual=d.item_id==null?d.target_item:null;}
   LIVE.sid=d.search_id;const prev=LIVE.last;LIVE.last=d.mode;
   if(d.mode==='SEARCHING'){S.screen='search';S.stage=d.stage;S.found=false;S.noimg=false}
   else if(d.mode==='FOUND'){S.screen='return';if(prev!=='FOUND'||!S.found){S.ft=Date.now();S.noimg=false;S.found=true;api('/items').then(l=>{S.items=l}).catch(()=>{})}}
