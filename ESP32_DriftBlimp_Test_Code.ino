@@ -14,7 +14,7 @@ const char* WIFI_PASSWORD = "dalton0802";
 
 // Homebase receiver address
 const char* HOMEBASE_URL =
-    "http://172.20.10.13:5000/upload";
+    "http://10.47.252.67:5000/upload";
 
 // -----------------------------------
 // CAPTURE AND RETRY SETTINGS
