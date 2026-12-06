@@ -44,3 +44,20 @@ the selected threshold are labeled while searching. The console reports
 `Found <item> at <percent>% confidence` when the item first meets the
 threshold. Press **O** to show or hide other recognized objects, and **Q** to
 quit.
+
+## Segment an object from a live camera with SAM 2
+
+Install the official `sam2` package and its PyTorch dependencies using the
+instructions in the [SAM 2 repository](https://github.com/facebookresearch/sam2),
+then download the SAM 2.1 tiny checkpoint to
+`checkpoints/sam2.1_hiera_tiny.pt`. Start the camera segmenter with:
+
+```powershell
+python sam2_live.py
+```
+
+Left-click the object and right-click background in the camera window. SAM 2
+propagates those prompts through short camera windows; the last mask's bounding
+box seeds the next window. Press **Q** to quit. Use `--camera` to select a
+different camera index, `--checkpoint` to set another checkpoint path, or
+`--window-frames` to change the number of frames processed at once.
