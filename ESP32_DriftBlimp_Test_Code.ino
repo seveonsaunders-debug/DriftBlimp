@@ -17,6 +17,15 @@ const char* HOMEBASE_URL =
     "http://172.20.10.13:5000/upload";
 
 // -----------------------------------
+// CAPTURE AND RETRY SETTINGS
+// -----------------------------------
+
+const unsigned long CAPTURE_INTERVAL = 5000;
+const unsigned long RETRY_DELAY = 3000;
+
+const int MAX_RETRIES = 3;
+
+// -----------------------------------
 // OV3660 CAMERA PIN CONFIGURATION
 // SAME CONFIGURATION AS TEST 2
 // -----------------------------------
@@ -172,9 +181,13 @@ bool connectWiFi() {
 // CAPTURE AND TRANSMIT IMAGE
 // -----------------------------------
 
+
 void captureAndSendImage() {
 
-    // Capture image
+    // -----------------------------------
+    // CAPTURE IMAGE
+    // -----------------------------------
+
     camera_fb_t* frame = esp_camera_fb_get();
 
     if (frame == nullptr) {
@@ -189,59 +202,106 @@ void captureAndSendImage() {
         (unsigned int)frame->len
     );
 
-    // Check Wi-Fi connection
-    if (WiFi.status() != WL_CONNECTED) {
+    bool imageSent = false;
 
-        Serial.println("Wi-Fi disconnected!");
+    // -----------------------------------
+    // TRANSMIT IMAGE WITH RETRIES
+    // -----------------------------------
 
-        esp_camera_fb_return(frame);
-        return;
-    }
-
-    // Send image to homebase
-    HTTPClient http;
-
-    http.begin(HOMEBASE_URL);
-    http.setTimeout(5000);
-
-    http.addHeader(
-        "Content-Type",
-        "image/jpeg"
-    );
-
-    Serial.println("Sending image to homebase...");
-
-    int responseCode = http.POST(
-        frame->buf,
-        frame->len
-    );
-
-    if (responseCode == 200) {
-
-        Serial.println(
-            "SUCCESS: Image sent to homebase!"
-        );
-
-    } else {
+    for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
 
         Serial.printf(
-            "Image transmission failed: %d\n",
-            responseCode
+            "Transmission attempt %d of %d\n",
+            attempt,
+            MAX_RETRIES
         );
 
-        if (responseCode < 0) {
-            Serial.println(
-                http.errorToString(responseCode)
+        // Check Wi-Fi connection
+        if (WiFi.status() != WL_CONNECTED) {
+
+            Serial.println("Wi-Fi disconnected!");
+
+            WiFi.reconnect();
+
+            unsigned long startTime = millis();
+
+            while (
+                WiFi.status() != WL_CONNECTED &&
+                millis() - startTime < 5000
+            ) {
+                delay(250);
+            }
+        }
+
+        if (WiFi.status() == WL_CONNECTED) {
+
+            HTTPClient http;
+
+            http.begin(HOMEBASE_URL);
+            http.setTimeout(5000);
+
+            http.addHeader(
+                "Content-Type",
+                "image/jpeg"
             );
+
+            int responseCode = http.POST(
+                frame->buf,
+                frame->len
+            );
+
+            if (responseCode == 200) {
+
+                Serial.println(
+                    "SUCCESS: Image received by homebase!"
+                );
+
+                imageSent = true;
+
+            } else {
+
+                Serial.printf(
+                    "Transmission failed: %d\n",
+                    responseCode
+                );
+
+                if (responseCode < 0) {
+                    Serial.println(
+                        http.errorToString(responseCode)
+                    );
+                }
+            }
+
+            http.end();
+        }
+
+        // Stop retrying after success
+        if (imageSent) {
+            break;
+        }
+
+        // Delay before another attempt
+        if (attempt < MAX_RETRIES) {
+
+            Serial.println("Retrying in 2 seconds...");
+
+            delay(RETRY_DELAY);
         }
     }
 
-    http.end();
+    // -----------------------------------
+    // RELEASE IMAGE MEMORY
+    // -----------------------------------
 
-    // Release image memory after transmission
     esp_camera_fb_return(frame);
 
     Serial.println("Image buffer released!");
+
+    if (!imageSent) {
+        Serial.println(
+            "All transmission attempts failed."
+        );
+    }
 }
 
 // -----------------------------------
@@ -272,20 +332,23 @@ void setup() {
         }
     }
 
-    // Single transmission test
-    delay(2000);
+    Serial.println("DriftBlimp automatic capture ready!");
 
-    captureAndSendImage();
-
-    Serial.println("Test 3 complete!");
 }
 
+
 // -----------------------------------
-// MAIN LOOP
+// MAIN LOOP - CONTINUOUS TRANSMISSION
 // -----------------------------------
 
 void loop() {
 
-    // Empty for now.
-    // Test 3 sends only one image.
+    Serial.println();
+    Serial.println("Starting image capture cycle...");
+
+    captureAndSendImage();
+
+    Serial.printf("Next capture in %lu seconds...\n", CAPTURE_INTERVAL / 1000);
+
+    delay(CAPTURE_INTERVAL);
 }
