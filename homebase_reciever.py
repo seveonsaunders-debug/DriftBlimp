@@ -247,7 +247,14 @@ display_window_open = False
 # ----------------------------------
 # 9. Process incoming images
 # ----------------------------------
+cv2.namedWindow(
+    "DriftBlimp Homebase Detection",
+    cv2.WINDOW_NORMAL
+)
 
+cv2.resizeWindow("DriftBlimp Homebase Detection", 960, 720)
+
+cv2.moveWindow("DriftBlimp Homebase Detection", 100, 100)
 while True:
 
     try:
